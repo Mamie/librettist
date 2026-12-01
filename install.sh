@@ -13,7 +13,7 @@ OLLAMA_MODEL="${LIBRETTIST_OLLAMA_MODEL:-qwen2.5:7b}"
 echo "=== Installing librettist (100% local macOS meeting notes) ==="
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
-  echo "Error: librettist requires macOS (15.0+ for native mic + system audio capture)."
+  echo "Error: librettist requires macOS (14.0+ for native mic + system audio capture)."
   exit 1
 fi
 
@@ -42,13 +42,17 @@ else
 fi
 
 echo ""
-echo "[2/5] Compiling native macOS ScreenCaptureKit audio recorder..."
+echo "[2/5] Compiling native macOS audio recorder..."
 mkdir -p "$REPO_DIR/bin"
-swiftc -O -parse-as-library \
-  -framework ScreenCaptureKit \
-  -framework AVFoundation \
-  -framework CoreMedia \
-  -framework Foundation \
+SWIFT_FLAGS=(-O -parse-as-library -framework CoreAudio -framework ScreenCaptureKit -framework AVFoundation -framework CoreMedia -framework Foundation)
+if echo 'import CoreAudio; @available(macOS 14.2, *) func _probe() { _ = CATapDescription.self }' \
+  | swiftc -typecheck - >/dev/null 2>&1; then
+  SWIFT_FLAGS+=(-DHAS_COREAUDIO_TAP)
+  echo "  -> CoreAudio Process Tap SDK detected (macOS 14.2+)."
+else
+  echo "  -> Using ScreenCaptureKit + AVAudioEngine backend (macOS 14.0–14.1 SDK)."
+fi
+swiftc "${SWIFT_FLAGS[@]}" \
   "$REPO_DIR/recorder/main.swift" \
   -o "$REPO_DIR/bin/meeting-recorder"
 
