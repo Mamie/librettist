@@ -4,7 +4,7 @@
 
 Record live meetings (Zoom, Google Meet, Microsoft Teams, or in-person) directly from your terminal.
 
-- **Botless system + mic audio capture:** Native macOS `ScreenCaptureKit` Swift binary captures both your voice and remote participants.
+- **Botless system + mic audio capture:** Native macOS Swift binary uses **CoreAudio Process Taps** (macOS 14.2+) or **ScreenCaptureKit** (macOS 14.0–14.1) for system audio alongside **`AVAudioEngine`** for your microphone—working cleanly with Zoom, Teams, Meet, and headphones/AirPods.
 - **Local transcription:** Apple Silicon–accelerated [`whisper.cpp`](https://github.com/ggml-org/whisper.cpp) (`ggml-small.en.bin`).
 - **Local AI summaries:** [`Ollama`](https://ollama.com) (`qwen2.5:7b` by default) turns transcripts into structured Markdown notes with TL;DR, Key Discussion Points, Decisions, Action Items (`- [ ]`), and a collapsible timestamped transcript.
 - **Plain Markdown output:** Saved to `~/Documents/MeetingNotes` (works great with Obsidian or any Markdown editor).
@@ -12,7 +12,7 @@ Record live meetings (Zoom, Google Meet, Microsoft Teams, or in-person) directly
 ---
 
 ## Requirements
-- **macOS 15.0+** (Apple Silicon recommended; 16 GB RAM recommended for `qwen2.5:7b`, or use a smaller Ollama model like `llama3.2:3b` on 8 GB Macs)
+- **macOS 14.0+** (macOS 14.2+ recommended for CoreAudio Process Taps; Apple Silicon recommended; 16 GB RAM recommended for `qwen2.5:7b`, or use a smaller Ollama model like `llama3.2:3b` on 8 GB Macs)
 - [Homebrew](https://brew.sh)
 - Xcode Command Line Tools (`xcode-select --install`)
 
@@ -99,6 +99,18 @@ Settings live in `~/.config/librettist/config.json` (run `librettist config` to 
 | `whisper_language` | `en` | Language code (or `auto` with a multilingual model) |
 | `keep_audio` | `false` | Save a compressed `.m4a` recording next to the Markdown note |
 | `auto_open_note` | `true` | Automatically open the finished Markdown file |
+| `audio_backend` | `auto` | System audio capture backend (`auto`, `coreaudio`, or `sck`) |
+
+---
+
+## Troubleshooting: Headphones / AirPods on Zoom
+- `librettist` automatically handles mid-call audio device switches and Bluetooth Hands-Free Profile (HFP) sample-rate changes.
+- On **macOS 14.0–14.1** (before CoreAudio Process Taps were added in 14.2), if AirPods in Zoom still only capture your mic, set **Zoom → Settings → Audio → Microphone** to **MacBook Built-in Microphone** while keeping **Speaker = AirPods** (prevents Bluetooth from dropping into low-bandwidth HFP mode).
+- You can also test forcing either system audio backend directly:
+  ```bash
+  librettist record "Audio Test" --no-mic --backend coreaudio
+  librettist record "Audio Test" --no-mic --backend sck
+  ```
 
 ---
 

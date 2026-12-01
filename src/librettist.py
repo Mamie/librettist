@@ -48,6 +48,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "auto_open_note": True,
     "capture_system_audio": True,
     "capture_microphone": True,
+    "audio_backend": "auto",
 }
 
 
@@ -134,7 +135,13 @@ def format_elapsed(seconds: float) -> str:
     return f"{hrs:02d}:{mins:02d}:{secs:02d}"
 
 
-def start_recording_process(title: str, cfg: dict[str, Any], no_mic: bool = False, no_system: bool = False) -> dict[str, Any]:
+def start_recording_process(
+    title: str,
+    cfg: dict[str, Any],
+    no_mic: bool = False,
+    no_system: bool = False,
+    backend: str | None = None,
+) -> dict[str, Any]:
     if STATE_FILE.exists():
         try:
             existing = json.loads(STATE_FILE.read_text(encoding="utf-8"))
@@ -156,7 +163,8 @@ def start_recording_process(title: str, cfg: dict[str, Any], no_mic: bool = Fals
     rec_dir.mkdir(parents=True, exist_ok=True)
     rec_log = rec_dir / "recorder.log"
 
-    cmd = [str(RECORDER_BIN), "--output-dir", str(rec_dir)]
+    chosen_backend = backend or str(cfg.get("audio_backend", "auto"))
+    cmd = [str(RECORDER_BIN), "--output-dir", str(rec_dir), "--backend", chosen_backend]
     if no_mic or not cfg.get("capture_microphone", True):
         cmd.append("--no-mic")
     if no_system or not cfg.get("capture_system_audio", True):
@@ -213,6 +221,19 @@ def stop_recorder_process(pid: int) -> None:
         pass
 
 
+def detect_peak_db(wav_path: Path, ffmpeg: str) -> float | None:
+    """Return max_volume in dB via ffmpeg volumedetect, or None if unreadable."""
+    res = subprocess.run(
+        [ffmpeg, "-i", str(wav_path), "-af", "volumedetect", "-f", "null", "-"],
+        capture_output=True,
+        text=True,
+    )
+    match = re.search(r"max_volume:\s*(-?\d+(?:\.\d+)?)\s*dB", res.stderr)
+    if match:
+        return float(match.group(1))
+    return None
+
+
 def mix_audio_to_16k_wav(rec_dir: Path) -> Path | None:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
@@ -226,8 +247,35 @@ def mix_audio_to_16k_wav(rec_dir: Path) -> Path | None:
     if not has_mic and not has_sys:
         return None
 
+    # Measure peak levels so a silent track's noise floor never drowns out real speech.
+    silence_threshold_db = -70.0
+    mic_db = detect_peak_db(mic_wav, ffmpeg) if has_mic else None
+    sys_db = detect_peak_db(sys_wav, ffmpeg) if has_sys else None
+
+    level_parts = []
+    if has_sys:
+        level_parts.append(f"system={sys_db:.1f} dB" if sys_db is not None else "system=unknown")
+    if has_mic:
+        level_parts.append(f"mic={mic_db:.1f} dB" if mic_db is not None else "mic=unknown")
+    log("Captured track peaks: " + ", ".join(level_parts))
+
+    sys_audible = has_sys and (sys_db is None or sys_db > silence_threshold_db)
+    mic_audible = has_mic and (mic_db is None or mic_db > silence_threshold_db)
+
+    if has_sys and not sys_audible:
+        log(
+            "Warning: system.wav appears silent (max < -70 dB). "
+            "Check System Settings -> Privacy & Security -> Screen & System Audio Recording "
+            "for your terminal app (or try `--backend sck`)."
+        )
+    if has_mic and not mic_audible:
+        log(
+            "Warning: mic.wav appears silent (max < -70 dB). "
+            "Check System Settings -> Privacy & Security -> Microphone for your terminal app."
+        )
+
     combined = rec_dir / "combined_16k.wav"
-    if has_mic and has_sys:
+    if mic_audible and sys_audible:
         cmd = [
             ffmpeg,
             "-y",
@@ -236,9 +284,9 @@ def mix_audio_to_16k_wav(rec_dir: Path) -> Path | None:
             "-i",
             str(sys_wav),
             "-filter_complex",
-            "[0:a]aresample=16000,aformat=channel_layouts=mono,dynaudnorm[a0];"
-            "[1:a]aresample=16000,aformat=channel_layouts=mono,dynaudnorm[a1];"
-            "[a0][a1]amix=inputs=2:duration=longest:normalize=0[out]",
+            "[0:a]aresample=16000,aformat=channel_layouts=mono,loudnorm=I=-16:TP=-1.5:LRA=11[a0];"
+            "[1:a]aresample=16000,aformat=channel_layouts=mono,loudnorm=I=-16:TP=-1.5:LRA=11[a1];"
+            "[a0][a1]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95[out]",
             "-map",
             "[out]",
             "-ar",
@@ -250,7 +298,7 @@ def mix_audio_to_16k_wav(rec_dir: Path) -> Path | None:
             str(combined),
         ]
     else:
-        src = mic_wav if has_mic else sys_wav
+        src = sys_wav if sys_audible else (mic_wav if mic_audible else (sys_wav if has_sys else mic_wav))
         cmd = [
             ffmpeg,
             "-y",
@@ -582,7 +630,13 @@ def cmd_record(args: argparse.Namespace) -> int:
     title = title or "Untitled Meeting"
 
     try:
-        state = start_recording_process(title, cfg, no_mic=args.no_mic, no_system=args.no_system)
+        state = start_recording_process(
+            title,
+            cfg,
+            no_mic=args.no_mic,
+            no_system=args.no_system,
+            backend=args.backend,
+        )
     except RuntimeError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -631,7 +685,13 @@ def cmd_start(args: argparse.Namespace) -> int:
     cfg = load_config()
     title = " ".join(args.title).strip() if args.title else "Untitled Meeting"
     try:
-        state = start_recording_process(title, cfg, no_mic=args.no_mic, no_system=args.no_system)
+        state = start_recording_process(
+            title,
+            cfg,
+            no_mic=args.no_mic,
+            no_system=args.no_system,
+            backend=args.backend,
+        )
     except RuntimeError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -806,12 +866,14 @@ def main() -> int:
     p_rec.add_argument("--output-dir", default=None, help="Override output directory")
     p_rec.add_argument("--no-mic", action="store_true", help="Capture system audio only")
     p_rec.add_argument("--no-system", action="store_true", help="Capture microphone only")
+    p_rec.add_argument("--backend", choices=["auto", "coreaudio", "sck"], default=None, help="System audio backend")
     p_rec.set_defaults(func=cmd_record)
 
     p_start = sub.add_parser("start", help="Start recording in the background")
     p_start.add_argument("title", nargs="*", help="Meeting title (optional)")
     p_start.add_argument("--no-mic", action="store_true", help="Capture system audio only")
     p_start.add_argument("--no-system", action="store_true", help="Capture microphone only")
+    p_start.add_argument("--backend", choices=["auto", "coreaudio", "sck"], default=None, help="System audio backend")
     p_start.set_defaults(func=cmd_start)
 
     p_stop = sub.add_parser("stop", help="Stop background recording, transcribe, and summarize")
